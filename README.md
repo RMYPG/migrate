@@ -19,12 +19,24 @@ A pull request that changes an application's files is checked by the
 
 ## In an application's image
 
-Each application builds the command from this module, at the version it chooses.
-One in Go adds it to its `go.mod`, so that its tests can bring their databases up
-to date with the same version, by `migrate.Up`:
+Every application has the command and its SQL files in
+its own image, so that they always match its server. The command is one file that
+needs nothing else, Go included.
+
+**In any language,** copy it from this repository's image:
+
+```dockerfile
+COPY --from=ghcr.io/rmypg/migrate:v0.2.0@sha256:… /migrate /migrate
+COPY migrations /migrations
+```
+
+The application's tests run the same command to bring their database up to date.
+
+**In Go,** the module takes the place of that image, so that `go.mod` names one
+version for the command and for the tests, which call `migrate.Up`:
 
 ```sh
-go get -tool github.com/RMYPG/migrate/cmd/migrate@v0.1.0
+go get -tool github.com/RMYPG/migrate/cmd/migrate@v0.2.0
 ```
 
 ```dockerfile
@@ -35,19 +47,6 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /migrate github.com/RMY
 COPY --from=build /migrate /migrate
 COPY migrations /migrations
 ```
-
-One in another language builds it in a stage of its own:
-
-```dockerfile
-FROM golang:1.27.2 AS migrate
-RUN CGO_ENABLED=0 GOBIN=/out go install github.com/RMYPG/migrate/cmd/migrate@v0.1.0
-
-# In the image, which needs no Go:
-COPY --from=migrate /out/migrate /migrate
-COPY migrations /migrations
-```
-
-Its tests run the command to bring their database up to date.
 
 Run `/migrate` with `DATABASE_URL` set, before the new version starts:
 
@@ -203,5 +202,6 @@ has made sure of it adds the row: the number, and what `sha256sum` prints.
 ## Work on it
 
 `mise install`, then `mise run ci`. The tests start their own PostgreSQL, without
-Docker. A release is a tag `vX.Y.Z` on `main`. Applications name the action by the
-tag's full commit.
+Docker. A release is a tag `vX.Y.Z` on `main`, which publishes
+`ghcr.io/rmypg/migrate:vX.Y.Z`. Applications name the action by the tag's full
+commit.
