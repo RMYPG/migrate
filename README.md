@@ -79,12 +79,15 @@ gives it that long.
 
 A run that is stopped, by SIGTERM as Kubernetes does or by Ctrl-C, tells
 PostgreSQL to cancel the statement that is running. It ends with 1 once
-PostgreSQL has rolled the file back and let go of its locks, which usually takes
-less than a second. It is safe to run again. If PostgreSQL doesn't answer, the run
-ends all the same, after 20 seconds at most. The statement can then hold its locks
-until `-statement-timeout`. So give the run at least the 30 seconds that Kubernetes
-gives by default (`terminationGracePeriodSeconds`): a run that is killed cancels
-nothing.
+PostgreSQL has let go of its locks, which usually takes less than a second. The
+file is rolled back, unless PostgreSQL was already committing it. Either way it is
+safe to run again.
+
+If PostgreSQL doesn't answer, the run ends all the same, after 20 seconds at most.
+The locks can then stay until `-statement-timeout`, or, if the network is gone,
+until PostgreSQL notices that, which can take longer. So give the run at least the
+30 seconds that Kubernetes gives by default (`terminationGracePeriodSeconds`): a
+run that is killed cancels nothing.
 
 An older image leaves a newer database alone. It applies nothing and ends with 0.
 
