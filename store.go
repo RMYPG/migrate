@@ -35,15 +35,25 @@ func newStore(all migrations) (store, error) {
 // look only in the schema where a new table goes, which can change: a schema
 // named like the role comes before public.
 func createDigests(ctx context.Context, db database.DBTxConn) error {
-	var exists bool
-	if err := db.QueryRowContext(ctx, `SELECT to_regclass('migration_digest') IS NOT NULL`).Scan(&exists); err != nil || exists {
+	if exists, err := hasDigests(ctx, db); err != nil || exists {
 		return err
 	}
 	_, err := db.ExecContext(ctx, `CREATE TABLE migration_digest(
 		version bigint PRIMARY KEY,
 		sha256 text NOT NULL
 	)`)
+	if err != nil {
+		// Another first run may have created it since.
+		if exists, again := hasDigests(ctx, db); again == nil && exists {
+			return nil
+		}
+	}
 	return err
+}
+
+func hasDigests(ctx context.Context, db database.DBTxConn) (exists bool, err error) {
+	err = db.QueryRowContext(ctx, `SELECT to_regclass('migration_digest') IS NOT NULL`).Scan(&exists)
+	return exists, err
 }
 
 // Insert records a version and its digest, in the transaction that ran the file.
@@ -67,8 +77,10 @@ func (s store) Insert(ctx context.Context, db database.DBTxConn, request databas
 	return err
 }
 
-// ListMigrations is what goose decides from, under its lock, before it applies
-// anything. So this is where a file that changed is refused.
+// ListMigrations is what goose decides from, so this is where a file that changed
+// is refused. goose asks twice: first without its lock, to see whether there is
+// anything to do, and then with it, before it applies anything. The second time
+// is the one that counts, since another run may have applied files in between.
 func (s store) ListMigrations(ctx context.Context, db database.DBTxConn) ([]*database.ListMigrationsResult, error) {
 	if err := createDigests(ctx, db); err != nil {
 		return nil, err

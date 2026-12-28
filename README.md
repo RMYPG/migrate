@@ -79,8 +79,12 @@ CREATE TABLE note(
 ```
 
 - Each file runs in a transaction of its own, together with the record that it
-  was applied. A file that fails leaves nothing. So a file has no `COMMIT` or
-  `ROLLBACK`, and `+goose NO TRANSACTION` is refused.
+  was applied. A file that fails leaves nothing. So a file with a `COMMIT` or
+  `ROLLBACK`, or with `+goose NO TRANSACTION`, is refused. An `END` of a
+  transaction is noticed only after the file ran, so what it did stays. The check
+  of the pull request finds that first.
+- `SET LOCAL`, and not `SET`: that would also hold for the files after it in the
+  same run, and not for those of a later one.
 - A file that has been released never changes. Write a new one, or see
   [when a released file is wrong](#when-a-released-file-is-wrong).
 - `+goose Down` is refused. To take something back, write a new file.
@@ -88,7 +92,8 @@ CREATE TABLE note(
 - A function's body goes between `-- +goose StatementBegin` and
   `-- +goose StatementEnd`, since goose otherwise ends a statement at each `;`.
 
-Files belong in the directory itself. One in a directory below it is not read.
+Files belong in the directory itself. One in a directory below it is not read. A
+`.go` file beside them is refused, so an `embed.go` goes elsewhere.
 
 `CREATE INDEX CONCURRENTLY` can't run in a transaction, so it can't run here. An
 index blocks writes to its table while it is built, which is short on a small one:

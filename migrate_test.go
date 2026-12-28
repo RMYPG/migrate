@@ -163,6 +163,38 @@ func TestSeveralAtOnceApplyOnce(t *testing.T) {
 	}
 }
 
+// goose looks at the history once before it takes the lock. On a database whose
+// history is new, both runs then find no table of digests.
+func TestTwoFirstRunsShareTheTableOfDigests(t *testing.T) {
+	for range 5 {
+		db := postgrestest.New(t)
+		if _, err := goose.EnsureDBVersion(open(t, db.URL(postgrestest.Owner))); err != nil {
+			t.Fatal(err)
+		}
+		var wait sync.WaitGroup
+		for range 2 {
+			conn := open(t, db.URL(postgrestest.Owner))
+			if err := conn.PingContext(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			wait.Go(func() {
+				if _, err := migrate.Up(t.Context(), conn, files("0001_a.sql", "CREATE TABLE a(i int);")); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wait.Wait()
+	}
+}
+
+// As an editor on Windows writes it.
+func TestAcceptsLinesThatEndWithSpace(t *testing.T) {
+	db := postgrestest.New(t)
+	all := fstest.MapFS{"0001_a.sql": {Data: []byte("-- +goose Up \t\r\n-- +goose StatementBegin\r\nSELECT 1;\r\n-- +goose StatementEnd\r\n")}}
+	mustApply(t, db, all, "0001_a")
+	mustApply(t, db, all)
+}
+
 func TestAFailedMigrationLeavesNothing(t *testing.T) {
 	db := postgrestest.New(t)
 	result, err := apply(t, db, files(
@@ -189,6 +221,8 @@ func TestRefusesAFileThatEndsItsTransaction(t *testing.T) {
 		"CREATE TABLE a(i int); commit ; BEGIN;",
 		"CREATE TABLE a(i int);\n  Commit Work And Chain;",
 		"CREATE TABLE a(i int);\nROLLBACK;",
+		"CREATE TABLE a(i int);\nCOMMIT /* the tables */;\nSELECT 1/0;",
+		"CREATE TABLE a(i int); /* done */ COMMIT -- the tables\n;\nSELECT 1/0;",
 	} {
 		db := postgrestest.New(t)
 		_, err := apply(t, db, files("0001_a.sql", sql))

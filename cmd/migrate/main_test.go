@@ -93,6 +93,13 @@ func TestRefusesAnAddressItCannotTrust(t *testing.T) {
 	}
 }
 
+func TestDoesNotRepeatAnArgument(t *testing.T) {
+	_, err := execute(t, "", "postgres://o:hunter2@db.example.com/x")
+	if err == nil || strings.Contains(err.Error(), "hunter2") || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Errorf("got %v", err)
+	}
+}
+
 // The password stays out of the errors of a database that doesn't answer, too.
 func TestAnUnreachableDatabase(t *testing.T) {
 	_, err := execute(t, "postgres://o:hunter2@127.0.0.1:1/x?connect_timeout=1", "-dir", directory(t, "SELECT 1;"))

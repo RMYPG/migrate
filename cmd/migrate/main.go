@@ -50,7 +50,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, out io.
 		return err
 	}
 	if flags.NArg() > 0 {
-		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+		// Not repeated here, since goose's own command takes the address as one.
+		return errors.New("it takes no arguments but options: the database's address goes in DATABASE_URL")
 	}
 	// PostgreSQL reads 0 as no limit at all.
 	if *lockTimeout < time.Millisecond || *statementTimeout < time.Millisecond {

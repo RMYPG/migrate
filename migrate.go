@@ -89,11 +89,12 @@ var (
 	fileName = regexp.MustCompile(`^[0-9]{4}_[a-z0-9_]*[a-z0-9]\.sql$`)
 	// goose reads every comment line with +goose in it, in any case.
 	gooseLine = regexp.MustCompile(`(?m)^[ \t]*--.*\+goose[ \t]*(.*?)[ \t\r]*$`)
+	comment   = regexp.MustCompile(`(?s)/\*.*?\*/|--[^\n]*`)
 	// A function's body, which may have a COMMIT of its own.
 	body = regexp.MustCompile(`(?s)-- \+goose StatementBegin.*?-- \+goose StatementEnd`)
 	// END does the same as COMMIT, but also ends a CASE. See store.Insert.
 	endOfTransaction = regexp.MustCompile(
-		`(?im)(?:^|;)[ \t]*(?:commit|rollback|abort)(?:[ \t]+(?:work|transaction))?(?:[ \t]+and[ \t]+(?:no[ \t]+)?chain)?[ \t]*;`)
+		`(?im)(?:^|;)\s*(?:commit|rollback|abort)(?:\s+(?:work|transaction))?(?:\s+and\s+(?:no\s+)?chain)?\s*;`)
 )
 
 // migrations are an application's files, the first being number 1.
@@ -149,10 +150,15 @@ func read(files fs.FS) (migrations, error) {
 func checkContent(sql string) error {
 	ups := 0
 	for _, line := range gooseLine.FindAllStringSubmatch(sql, -1) {
-		switch annotation := line[1]; {
-		case line[0] == "-- +goose Up":
+		annotation := line[1]
+		switch strings.TrimRight(line[0], " \t\r") {
+		case "-- +goose Up":
 			ups++
-		case line[0] == "-- +goose StatementBegin", line[0] == "-- +goose StatementEnd":
+			continue
+		case "-- +goose StatementBegin", "-- +goose StatementEnd":
+			continue
+		}
+		switch {
 		case strings.EqualFold(annotation, "down"):
 			return errors.New("has a +goose Down part: to take something back, write a new migration")
 		default:
@@ -162,7 +168,9 @@ func checkContent(sql string) error {
 	if ups != 1 {
 		return fmt.Errorf(`has %d lines "-- +goose Up", not one`, ups)
 	}
-	if endOfTransaction.MatchString(body.ReplaceAllString(sql, "")) {
+	// As it is too, since what looks like a comment can be in a text.
+	sql = body.ReplaceAllString(sql, "")
+	if endOfTransaction.MatchString(sql) || endOfTransaction.MatchString(comment.ReplaceAllString(sql, " ")) {
 		return errors.New("ends its transaction: each file is one, so that one that fails leaves nothing")
 	}
 	return nil
