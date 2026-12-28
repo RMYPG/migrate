@@ -1,17 +1,23 @@
 name: CI
 
-# A release is a tag vX.Y.Z on main. It publishes nothing: applications take the
-# program as a Go module and the action by its commit.
+# Tests pull requests and builds their image without pushing it. A vX.Y.Z tag is a
+# release: it runs the lint and the tests again, then publishes
+# ghcr.io/rmypg/migrate:vX.Y.Z.
+# That changes no application, since each names the version it uses.
 on:
   pull_request:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 # Each job declares what it needs; nothing is granted by default.
 permissions: {}
 
 concurrency:
-  # A newer push to a pull request supersedes the older run.
+  # A newer push to a pull request supersedes the older run. A tag's run always
+  # finishes, and its group is its own ref.
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -33,6 +39,7 @@ jobs:
 
   # Uses the action as an application does, on the example.
   action:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -48,3 +55,86 @@ jobs:
           directory: example/migrations
           owner: app_owner
           roles: app_server
+
+  # Builds and starts the image with the workflow's read-only token. Only the
+  # publish job, which pull requests never run, can write packages.
+  image:
+    needs: check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
+        with:
+          version: 2026.10.8
+          install_args: github:theseus-rs/postgresql-binaries
+          # What a release holds must not come from a cache that others fill.
+          cache: false
+
+      - name: Build the image
+        run: docker build --tag migrate:ci .
+
+      - name: Smoke-test the image
+        env:
+          # Only the database, which is all that was installed.
+          MISE_EXEC_AUTO_INSTALL: 'false'
+        run: mise exec -- scripts/smoke-test-image.sh migrate:ci
+
+  publish:
+    needs: check
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/rmypg/migrate:${{ github.ref_name }}
+    steps:
+      # The whole history, so that the check below can see main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A release is a commit that reached main. The tag filter above can't say
+      # that, and a tag pushed from a branch would otherwise publish its code.
+      - name: Check the tagged commit is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
+        with:
+          version: 2026.10.8
+          install_args: github:theseus-rs/postgresql-binaries
+          # What a release holds must not come from a cache that others fill.
+          cache: false
+
+      # The labels name the repository and the commit the image comes from.
+      - name: Build the image
+        run: |
+          docker build --tag "$IMAGE" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+
+      - name: Smoke-test the image
+        env:
+          # Only the database, which is all that was installed.
+          MISE_EXEC_AUTO_INSTALL: 'false'
+        run: mise exec -- scripts/smoke-test-image.sh "$IMAGE"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The image that was just tested, not a second build.
+      - name: Publish the image
+        run: docker push "$IMAGE"
