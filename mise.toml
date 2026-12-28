@@ -1,12 +1,18 @@
 [tools]
-# Keep in step with the Dockerfile's build image.
 go = "1.27.2"
 golangci-lint = "2.15.0"
 jactionlint = "2.3.0"
 # jactionlint checks workflow scripts with it.
 shellcheck = "0.11.0"
+
 # The SQL linter that check.sh runs on an application's new migrations.
-"github:sbdchd/squawk" = { version = "2.77.0", asset_pattern = "squawk-linux-x64", bin = "squawk" }
+[tools."github:sbdchd/squawk"]
+version = "2.77.0"
+asset_pattern = "squawk-linux-x64"
+bin = "squawk"
+
+[tools."github:sbdchd/squawk".platforms]
+linux-x64 = { checksum = "sha256:375bf3d208936ea3832a940fbf487f9651d66504b110a8b68cb9619af37d8d77" }
 
 # The PostgreSQL that migrations are tried on, the major version of our
 # databases. The archive brings the libraries it needs, so neither Docker nor the
@@ -27,7 +33,7 @@ run = [
   "go mod tidy -diff",
   "golangci-lint run",
   "jactionlint",
-  "shellcheck check.sh scripts/*.sh",
+  "shellcheck check.sh",
 ]
 
 [tasks.test]
@@ -35,5 +41,5 @@ description = "Run the tests with the race detector"
 run = "go test -race -count=1 ./..."
 
 [tasks.ci]
-description = "Run the linters and the tests, as CI does before building the image"
+description = "Run the linters and the tests, as CI does"
 depends = ["lint", "test"]

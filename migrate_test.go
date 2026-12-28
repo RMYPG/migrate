@@ -182,19 +182,43 @@ func TestAFailedMigrationLeavesNothing(t *testing.T) {
 	mustApply(t, db, files("0001_a.sql", "CREATE TABLE a(i int);", "0002_b.sql", "CREATE TABLE b(i int);"), "0002_b")
 }
 
-func TestBuildsAnIndexOutsideATransaction(t *testing.T) {
-	db := postgrestest.New(t)
-	all := files("0001_a.sql", "CREATE TABLE a(i int);")
-	all["0002_index.sql"] = &fstest.MapFile{Data: []byte(`-- +goose NO TRANSACTION
--- +goose Up
-DROP INDEX CONCURRENTLY IF EXISTS a_i;
-CREATE INDEX CONCURRENTLY a_i ON a(i);
-`)}
-	mustApply(t, db, all, "0001_a", "0002_index")
-	mustApply(t, db, all)
-	if d := text(t, db, "SELECT count(*)::text FROM migration_digest"); d != "2" {
-		t.Errorf("%s digests, want 2", d)
+// Such a file has already kept what it did when it fails.
+func TestRefusesAFileThatEndsItsTransaction(t *testing.T) {
+	for _, sql := range []string{
+		"BEGIN;\nCREATE TABLE a(i int);\nCOMMIT;\nSELECT 1/0;",
+		"CREATE TABLE a(i int); commit ; BEGIN;",
+		"CREATE TABLE a(i int);\n  Commit Work And Chain;",
+		"CREATE TABLE a(i int);\nROLLBACK;",
+	} {
+		db := postgrestest.New(t)
+		_, err := apply(t, db, files("0001_a.sql", sql))
+		refuse(t, err, "0001_a.sql ends its transaction")
+		if a := text(t, db, "SELECT coalesce(to_regclass('a')::text, 'none')"); a != "none" {
+			t.Errorf("%q left a table", sql)
+		}
 	}
+	// PostgreSQL reads END as COMMIT too, but it also ends a CASE, so only the
+	// run can tell. It is not recorded as applied.
+	db := postgrestest.New(t)
+	_, err := apply(t, db, files("0001_a.sql", "CREATE TABLE a(i int);\nEND;"))
+	refuse(t, err, "0001_a: the file ended its transaction")
+	if n := text(t, db, "SELECT count(*)::text FROM goose_db_version WHERE version_id > 0"); n != "0" {
+		t.Error("it is recorded as applied")
+	}
+}
+
+func TestAcceptsWordsThatOnlyLookLikeTheEnd(t *testing.T) {
+	db := postgrestest.New(t)
+	mustApply(t, db, files("0001_a.sql", `CREATE TABLE a(i int, commit text DEFAULT 'commit');
+INSERT INTO a SELECT CASE WHEN true THEN 1
+END;
+-- +goose StatementBegin
+CREATE PROCEDURE p() LANGUAGE plpgsql AS $$
+BEGIN
+	COMMIT;
+END;
+$$;
+-- +goose StatementEnd`), "0001_a")
 }
 
 // If this program is given up, goose's own command goes on with its database.
@@ -210,10 +234,33 @@ func TestGooseCanTakeOver(t *testing.T) {
 	if err != nil || len(results) != 1 {
 		t.Fatalf("goose applied %d, want 1: %v", len(results), err)
 	}
-	// And back: a version without a digest is accepted, and named.
-	result, err := apply(t, db, all)
-	if err != nil || strings.Join(result.Unchecked, " ") != "0002_b" {
-		t.Errorf("unchecked %q, want 0002_b: %v", result.Unchecked, err)
+	// Not back again, since nothing says what goose applied.
+	_, err = apply(t, db, all)
+	refuse(t, err, "0002_b was applied without a digest")
+}
+
+// Another version of the application can apply other files while this one waits
+// for the lock. It has to notice before it applies anything.
+func TestLooksAgainOnceItHasTheLock(t *testing.T) {
+	db := postgrestest.New(t)
+	one := "CREATE TABLE a(i int);"
+	mustApply(t, db, files("0001_a.sql", one), "0001_a")
+	first := make(chan error)
+	owner := open(t, db.URL(postgrestest.Owner))
+	go func() {
+		_, err := migrate.Up(t.Context(), owner, files("0001_a.sql", one, "0002_b.sql", "SELECT pg_sleep(1.5);"))
+		first <- err
+	}()
+	for text(t, db, "SELECT count(*)::text FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%pg_sleep(1.5)%' AND pid <> pg_backend_pid()") == "0" {
+		time.Sleep(20 * time.Millisecond)
+	}
+	result, err := apply(t, db, files("0001_a.sql", one, "0002_b.sql", "SELECT 2;", "0003_c.sql", "CREATE TABLE c(i int);"))
+	refuse(t, err, "0002_b changed after it was applied")
+	if len(result.Applied) > 0 {
+		t.Errorf("applied %q first", result.Applied)
+	}
+	if err := <-first; err != nil {
+		t.Error(err)
 	}
 }
 
@@ -233,6 +280,8 @@ func TestRefusesFilesThatBreakTheRules(t *testing.T) {
 		"no annotation":  {fstest.MapFS{"0001_a.sql": {Data: []byte(good)}}, "0001_a"},
 		"down":           {files("0001_a.sql", good+"\n-- +goose Down\nDROP TABLE a;"), "+goose Down"},
 		"down, spaced":   {files("0001_a.sql", good+"\n  --   +goose   down\nDROP TABLE a;"), "+goose Down"},
+		"no transaction": {files("0001_a.sql", "-- +goose NO TRANSACTION\n"+good), "+goose NO TRANSACTION"},
+		"up twice":       {files("0001_a.sql", good+"\n"+up+good), "+goose Up"},
 		"substitution":   {files("0001_a.sql", "-- +goose ENVSUB ON\n"+good), "+goose ENVSUB"},
 		"go in the list": {fstest.MapFS{"0001_a.sql": {Data: []byte(up + good)}, "0002_b.go": {}}, "0002_b.go"},
 	} {

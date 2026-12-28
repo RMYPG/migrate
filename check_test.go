@@ -92,7 +92,22 @@ func TestCheck(t *testing.T) {
 		}, "All checks passed", true},
 		"SQL that doesn't run": {func(r repository) { r.write("0002_b.sql", "INSERT INTO missing VALUES (1);") }, `"missing" does not exist`, false},
 		"a gap":                {func(r repository) { r.write("0003_c.sql", "CREATE TABLE c(i bigint);") }, "0003_c.sql is not number 2", false},
-		"a badly named file":   {func(r repository) { r.write("0002_B.SQL", "CREATE TABLE b(i bigint);") }, "0002_B.SQL", false},
+		"a commit in it":       {func(r repository) { r.write("0002_b.sql", "CREATE TABLE b(i bigint);\nCOMMIT;") }, "ends its transaction", false},
+		"a Go file":            {func(r repository) { r.writeFile("embed.go", "package migrations\n") }, "embed.go: a migration is SQL", false},
+		"a link with the same text": {func(r repository) {
+			path := filepath.Join(r.dir, "db/migrations/0001_a.sql")
+			content, err := os.ReadFile(path)
+			if err != nil {
+				r.t.Fatal(err)
+			}
+			if err := os.Remove(path); err != nil {
+				r.t.Fatal(err)
+			}
+			if err := os.Symlink(string(content), path); err != nil {
+				r.t.Fatal(err)
+			}
+		}, "0001_a.sql is not a plain file", false},
+		"a badly named file": {func(r repository) { r.write("0002_B.SQL", "CREATE TABLE b(i bigint);") }, "0002_B.SQL", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

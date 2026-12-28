@@ -21,9 +21,6 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
-// version is the release, set when the image is built.
-var version = "dev"
-
 func main() {
 	// Kubernetes ends a pod with SIGTERM. PostgreSQL then rolls back.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -49,16 +46,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, out io.
 	lockTimeout := flags.Duration("lock-timeout", 5*time.Second,
 		"how long a statement may wait for a lock, since everyone after it waits too")
 	statementTimeout := flags.Duration("statement-timeout", 5*time.Minute, "how long a statement may run")
-	showVersion := flags.Bool("version", false, "print the version and end")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
-	}
-	if *showVersion {
-		_, err := fmt.Fprintln(out, version)
-		return err
 	}
 	// PostgreSQL reads 0 as no limit at all.
 	if *lockTimeout < time.Millisecond || *statementTimeout < time.Millisecond {
@@ -78,9 +70,6 @@ func run(ctx context.Context, args []string, getenv func(string) string, out io.
 	for _, name := range result.Applied {
 		_, _ = fmt.Fprintln(out, "applied", name)
 	}
-	for _, name := range result.Unchecked {
-		_, _ = fmt.Fprintln(out, "not checked for changes, since something else applied it:", name)
-	}
 	if err == nil && len(result.Applied) == 0 {
 		_, _ = fmt.Fprintln(out, "nothing to apply")
 	}
@@ -95,9 +84,15 @@ func configuration(address string) (*pgx.ConnConfig, error) {
 	if address == "" {
 		return nil, errors.New("not set")
 	}
-	// Parsed here first, since the error of a URL that isn't one quotes it.
-	if u, err := url.Parse(address); err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+	// Checked here first, since an error of pgx quotes what it takes for the host
+	// or the database's name. That is a part of the password if a character in it
+	// that means something in a URL was not encoded.
+	u, err := url.Parse(address)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		return nil, errors.New("not a postgres:// URL")
+	}
+	if u.User == nil || strings.Count(address, "@") != 1 {
+		return nil, errors.New("not postgres://ROLE:PASSWORD@HOST/DATABASE, where a special character in the password is percent-encoded")
 	}
 	cfg, err := pgx.ParseConfig(address)
 	if err != nil {

@@ -25,9 +25,6 @@ import (
 type Result struct {
 	// Applied names the migrations this run applied, in order.
 	Applied []string
-	// Unchecked names those the database has without a digest, because something
-	// other than this package applied them. A later change to one goes unseen.
-	Unchecked []string
 }
 
 // lockSeconds is how long a run waits for another one to end.
@@ -46,11 +43,6 @@ func Up(ctx context.Context, db *sql.DB, files fs.FS) (Result, error) {
 	if err := checkOwner(ctx, db); err != nil {
 		return result, err
 	}
-	// Before anything runs, so that nothing is built on an edited file.
-	if _, err := all.check(ctx, db); err != nil {
-		return result, err
-	}
-
 	history, err := newStore(all)
 	if err != nil {
 		return result, err
@@ -75,11 +67,6 @@ func Up(ctx context.Context, db *sql.DB, files fs.FS) (Result, error) {
 	for _, m := range done {
 		result.Applied = append(result.Applied, name(m.Source.Path))
 	}
-	if err != nil {
-		return result, err
-	}
-	// Again, since another run may have applied other files while this one waited.
-	result.Unchecked, err = all.check(ctx, db)
 	return result, err
 }
 
@@ -100,9 +87,13 @@ func checkOwner(ctx context.Context, db *sql.DB) error {
 
 var (
 	fileName = regexp.MustCompile(`^[0-9]{4}_[a-z0-9_]*[a-z0-9]\.sql$`)
-	upLine   = regexp.MustCompile(`(?m)^-- \+goose Up[ \t\r]*$`)
 	// goose reads every comment line with +goose in it, in any case.
-	refusedLine = regexp.MustCompile(`(?im)^[ \t]*--.*\+goose[ \t]+(down|envsub)`)
+	gooseLine = regexp.MustCompile(`(?m)^[ \t]*--.*\+goose[ \t]*(.*?)[ \t\r]*$`)
+	// A function's body, which may have a COMMIT of its own.
+	body = regexp.MustCompile(`(?s)-- \+goose StatementBegin.*?-- \+goose StatementEnd`)
+	// END does the same as COMMIT, but also ends a CASE. See store.Insert.
+	endOfTransaction = regexp.MustCompile(
+		`(?im)(?:^|;)[ \t]*(?:commit|rollback|abort)(?:[ \t]+(?:work|transaction))?(?:[ \t]+and[ \t]+(?:no[ \t]+)?chain)?[ \t]*;`)
 )
 
 // migrations are an application's files, the first being number 1.
@@ -142,15 +133,8 @@ func read(files fs.FS) (migrations, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !upLine.Match(content) {
-			return nil, fmt.Errorf(`%s has no line "-- +goose Up"`, file)
-		}
-		switch refused := refusedLine.FindSubmatch(content); {
-		case refused == nil:
-		case strings.EqualFold(string(refused[1]), "down"):
-			return nil, fmt.Errorf("%s has a +goose Down part: to take something back, write a new migration", file)
-		default:
-			return nil, fmt.Errorf("%s uses +goose ENVSUB: the same file would do different things", file)
+		if err := checkContent(string(content)); err != nil {
+			return nil, fmt.Errorf("%s %w", file, err)
 		}
 		all = append(all, migration{name: name(file), digest: digest(content)})
 	}
@@ -158,4 +142,28 @@ func read(files fs.FS) (migrations, error) {
 		return nil, errors.New("no migrations: is this the right directory?")
 	}
 	return all, nil
+}
+
+// checkContent refuses what goose would accept and this package can't: anything
+// that keeps a file from running once, in one transaction.
+func checkContent(sql string) error {
+	ups := 0
+	for _, line := range gooseLine.FindAllStringSubmatch(sql, -1) {
+		switch annotation := line[1]; {
+		case line[0] == "-- +goose Up":
+			ups++
+		case line[0] == "-- +goose StatementBegin", line[0] == "-- +goose StatementEnd":
+		case strings.EqualFold(annotation, "down"):
+			return errors.New("has a +goose Down part: to take something back, write a new migration")
+		default:
+			return fmt.Errorf("has +goose %s: only Up, StatementBegin and StatementEnd are read here, written like -- +goose Up", annotation)
+		}
+	}
+	if ups != 1 {
+		return fmt.Errorf(`has %d lines "-- +goose Up", not one`, ups)
+	}
+	if endOfTransaction.MatchString(body.ReplaceAllString(sql, "")) {
+		return errors.New("ends its transaction: each file is one, so that one that fails leaves nothing")
+	}
+	return nil
 }

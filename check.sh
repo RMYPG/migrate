@@ -46,10 +46,16 @@ in_repository merge-base --is-ancestor "$base" HEAD ||
 extract() {
   local commit=$1 to=$2 path
   mkdir "$to"
-  in_repository ls-tree -z --name-only --full-tree "$commit" -- "$directory/" >"$work/paths"
-  while IFS= read -r -d '' path; do
+  in_repository ls-tree -z --format='%(objectmode) %(path)' --full-tree "$commit" -- "$directory/" >"$work/paths"
+  while read -r -d '' mode path; do
     case ${path,,} in
-      *.sql) in_repository show "$commit:$path" >"$to/${path##*/}" ;;
+      *.sql)
+        # The text of a link can be the text of the file it takes the place of.
+        [ "$commit" != HEAD ] || [ "$mode" = 100644 ] || [ "$mode" = 100755 ] || fail "$path is not a plain file"
+        in_repository show "$commit:$path" >"$to/${path##*/}"
+        ;;
+      # The migrate command refuses the directory that holds one.
+      *.go) [ "$commit" != HEAD ] || fail "$path: a migration is SQL" ;;
     esac
   done <"$work/paths"
 }

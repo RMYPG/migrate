@@ -72,7 +72,15 @@ func TestRefusesAnAddressItCannotTrust(t *testing.T) {
 		"host=db.example.com password=hunter2":                    "not a postgres:// URL",
 		"postgres://o:hunter2@db.example.com:port/x":              "not a postgres:// URL",
 		"postgres://o:hunter2@db.example.com/x?sslmode=hunter3":   "sslmode",
-		"postgres://o:hunter2%zz@db.example.com/x":                "not a postgres:// URL",
+		// Passwords that were not encoded.
+		"postgres://o:pre@hunter2@db.example.com/x?sslmode=verify-full":   "percent-encoded",
+		"postgres://o:/hunter2@db.example.com/x?sslmode=verify-full":      "percent-encoded",
+		"postgres://o:47/hunter2@db.example.com/x?sslmode=verify-full":    "percent-encoded",
+		"postgres://o:ab@cd/hunter2@db.example.com/x?sslmode=verify-full": "percent-encoded",
+		"postgres://o:47?hunter2@db.example.com/x?sslmode=verify-full":    "percent-encoded",
+		"postgres://o:47#hunter2@db.example.com/x?sslmode=verify-full":    "percent-encoded",
+		"postgres://o:pre%40hunter2@db.example.com/x?sslmode=disable":     "certificate",
+		"postgres://o:hunter2%zz@db.example.com/x":                        "not a postgres:// URL",
 	} {
 		_, err := execute(t, address, "-dir", dir)
 		if err == nil || !strings.Contains(err.Error(), reason) {

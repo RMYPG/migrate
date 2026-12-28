@@ -32,14 +32,20 @@ runs:
         OWNER: ${{ inputs.owner }}
         ROLES: ${{ inputs.roles }}
         MISE_TRUSTED_CONFIG_PATHS: ${{ github.action_path }}
+        # Not the linters of this repository, which mise.toml lists too.
+        MISE_EXEC_AUTO_INSTALL: 'false'
       run: |
         set -euo pipefail
         # A pull request is checked out merged into its base, which is then the
-        # first parent. Without both parents there is nothing to compare with.
-        if [ "$GITHUB_EVENT_NAME" != pull_request ] || ! git rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null; then
+        # first parent. A branch's own last commit can be a merge too, so it has
+        # to be the commit that GitHub made.
+        if [ "$GITHUB_EVENT_NAME" != pull_request ] || [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ] ||
+          ! git rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null; then
           echo '::error::This check runs on pull_request, after actions/checkout with fetch-depth: 2 and no ref.'
           exit 1
         fi
-        read -ra roles <<<"$ROLES"
+        # On one line or on several.
+        roles=()
+        while read -ra line; do roles+=("${line[@]}"); done <<<"$ROLES"
         base=$(git rev-parse 'HEAD^1')
         mise -C "$ACTION" exec -- "$ACTION/check.sh" "$PWD" "$DIRECTORY" "$base" "$OWNER" "${roles[@]}"

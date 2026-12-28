@@ -31,14 +31,6 @@ func newStore(all migrations) (store, error) {
 	return store{Store: base, all: all}, err
 }
 
-// CreateVersionTable runs under goose's lock, so two first runs can't collide.
-func (s store) CreateVersionTable(ctx context.Context, db database.DBTxConn) error {
-	if err := s.Store.CreateVersionTable(ctx, db); err != nil {
-		return err
-	}
-	return createDigests(ctx, db)
-}
-
 // createDigests creates the table unless one is in sight. IF NOT EXISTS would
 // look only in the schema where a new table goes, which can change: a schema
 // named like the role comes before public.
@@ -54,8 +46,7 @@ func createDigests(ctx context.Context, db database.DBTxConn) error {
 	return err
 }
 
-// Insert records a version and its digest in one statement, so that neither is
-// there without the other, even after a file that runs outside a transaction.
+// Insert records a version and its digest, in the transaction that ran the file.
 func (s store) Insert(ctx context.Context, db database.DBTxConn, request database.InsertRequest) error {
 	if request.Version == 0 {
 		// goose's mark for a new history.
@@ -64,50 +55,53 @@ func (s store) Insert(ctx context.Context, db database.DBTxConn, request databas
 	if request.Version > int64(len(s.all)) {
 		return fmt.Errorf("goose applied number %d, which was not read", request.Version)
 	}
-	// A database that goose's own command migrated has no such table yet.
-	if err := createDigests(ctx, db); err != nil {
+	// PostgreSQL refuses this outside a transaction.
+	if _, err := db.ExecContext(ctx, "SAVEPOINT recorded"); err != nil {
+		return fmt.Errorf("the file ended its transaction, so what it did stays: %w", err)
+	}
+	if err := s.Store.Insert(ctx, db, request); err != nil {
 		return err
 	}
-	_, err := db.ExecContext(ctx, `WITH version AS (
-			INSERT INTO `+history+`(version_id, is_applied) VALUES ($1, true)
-		)
-		INSERT INTO migration_digest(version, sha256) VALUES ($1, $2)`,
+	_, err := db.ExecContext(ctx, "INSERT INTO migration_digest(version, sha256) VALUES ($1, $2)",
 		request.Version, s.all[request.Version-1].digest)
 	return err
 }
 
+// ListMigrations is what goose decides from, under its lock, before it applies
+// anything. So this is where a file that changed is refused.
+func (s store) ListMigrations(ctx context.Context, db database.DBTxConn) ([]*database.ListMigrationsResult, error) {
+	if err := createDigests(ctx, db); err != nil {
+		return nil, err
+	}
+	if err := s.check(ctx, db); err != nil {
+		return nil, err
+	}
+	return s.Store.ListMigrations(ctx, db)
+}
+
 // check refuses if one of the migrations that the database has is not the file
-// here any more. It returns the names of those the database has no digest of.
-// It passes over those that only the database knows.
-func (all migrations) check(ctx context.Context, db *sql.DB) (unchecked []string, err error) {
-	var migrated, digests bool
-	err = db.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL, to_regclass('migration_digest') IS NOT NULL`,
-		history).Scan(&migrated, &digests)
-	if err != nil || !migrated {
-		return nil, err
-	}
-	query := `SELECT version_id, sha256 FROM ` + history + ` LEFT JOIN migration_digest ON version = version_id
-		WHERE version_id BETWEEN 1 AND $1 ORDER BY version_id`
-	if !digests {
-		query = `SELECT version_id, NULL FROM ` + history + ` WHERE version_id BETWEEN 1 AND $1 ORDER BY version_id`
-	}
-	rows, err := db.QueryContext(ctx, query, len(all))
+// here any more, or if nothing says what it was. It passes over those that only
+// the database knows.
+func (s store) check(ctx context.Context, db database.DBTxConn) error {
+	rows, err := db.QueryContext(ctx, `SELECT version_id, sha256
+		FROM `+history+` LEFT JOIN migration_digest ON version = version_id
+		WHERE version_id BETWEEN 1 AND $1 ORDER BY version_id`, len(s.all))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var version int64
 		var applied sql.NullString
 		if err := rows.Scan(&version, &applied); err != nil {
-			return nil, err
+			return err
 		}
-		m := all[version-1]
-		if !applied.Valid {
-			unchecked = append(unchecked, m.name)
-		} else if applied.String != m.digest {
-			return nil, fmt.Errorf("%s changed after it was applied: bring it back as it was, and write a new migration", m.name)
+		switch m := s.all[version-1]; {
+		case !applied.Valid:
+			return fmt.Errorf("%s was applied without a digest, so something else applied it, and it can't be checked", m.name)
+		case applied.String != m.digest:
+			return fmt.Errorf("%s changed after it was applied: bring it back as it was, and write a new migration", m.name)
 		}
 	}
-	return unchecked, rows.Err()
+	return rows.Err()
 }

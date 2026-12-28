@@ -9,6 +9,8 @@ does the applying. This adds what goose's own command doesn't do:
   so any other role is refused, a superuser included.
 - **Never past an edited file.** A file that changed after it was applied stops
   the run before anything is applied.
+- **Each file whole or not at all.** A file that ends its own transaction is
+  refused.
 - **Only to a server it can verify.** Its certificate has to match its name,
   unless the server is on the same machine.
 
@@ -17,9 +19,28 @@ A pull request that changes an application's files is checked by the
 
 ## In an application's image
 
+Each application builds the command from this module, at the version it chooses.
+One in Go adds it to its `go.mod`, so that its tests can bring their databases up
+to date with the same version, by `migrate.Up`:
+
+```sh
+go get -tool github.com/RMYPG/migrate/cmd/migrate@v0.1.0
+```
+
 ```dockerfile
-COPY --from=ghcr.io/rmypg/migrate:v0.1.0@sha256:… /migrate /migrate
+# In the stage that builds the server, after go mod download:
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /migrate github.com/RMYPG/migrate/cmd/migrate
+
+# In the image:
+COPY --from=build /migrate /migrate
 COPY migrations /migrations
+```
+
+One in another language builds it in a stage of its own:
+
+```dockerfile
+FROM golang:1.27.2 AS migrate
+RUN CGO_ENABLED=0 GOBIN=/out go install github.com/RMYPG/migrate/cmd/migrate@v0.1.0
 ```
 
 Run `/migrate` with `DATABASE_URL` set, before the new version starts:
@@ -29,14 +50,18 @@ postgres://OWNER:PASSWORD@HOST/DATABASE?sslmode=verify-full&sslrootcert=/path/ca
 ```
 
 It ends with 0 when the database has every file, and with 1 and the reason
-otherwise. `-help` lists the options. An address that isn't accepted is never
-printed, nor is its password.
+otherwise. `-help` lists the options. A character in the password that means
+something in a URL, such as `/`, `@`, `?` or `#`, has to be percent-encoded. An
+address with one that isn't is refused, and no error shows the password.
 
 A statement that waits 5 seconds for a lock gives up (`-lock-timeout`). While it
 waits, everyone who comes after it waits too, so without a limit one long query
 and one migration can stop an application. Its file is rolled back, and it is
-safe to run again. A statement may run for 5 minutes (`-statement-timeout`). A
-file that needs longer can say `SET LOCAL statement_timeout = '30min';`.
+safe to run again. An application that has to answer sooner sets less.
+
+A statement may run for 5 minutes (`-statement-timeout`). A file that needs longer
+can say `SET LOCAL statement_timeout = '10min';`, if whatever runs the command
+gives it that long.
 
 An older image leaves a newer database alone. It applies nothing and ends with 0.
 
@@ -54,36 +79,49 @@ CREATE TABLE note(
 ```
 
 - Each file runs in a transaction of its own, together with the record that it
-  was applied. A file that fails leaves nothing.
-- A file that has been released never changes. Write a new one.
+  was applied. A file that fails leaves nothing. So a file has no `COMMIT` or
+  `ROLLBACK`, and `+goose NO TRANSACTION` is refused.
+- A file that has been released never changes. Write a new one, or see
+  [when a released file is wrong](#when-a-released-file-is-wrong).
 - `+goose Down` is refused. To take something back, write a new file.
 - `+goose ENVSUB` is refused, since the same file could then do different things.
 - A function's body goes between `-- +goose StatementBegin` and
   `-- +goose StatementEnd`, since goose otherwise ends a statement at each `;`.
 
-An index on a table in use is built outside a transaction, in a file with
-nothing else in it. Such a file isn't rolled back: if it stops halfway, what it
-did stays, and it runs again. So it first removes what the last attempt left:
+Files belong in the directory itself. One in a directory below it is not read.
+
+`CREATE INDEX CONCURRENTLY` can't run in a transaction, so it can't run here. An
+index blocks writes to its table while it is built, which is short on a small one:
 
 ```sql
--- squawk-disable-assume-in-transaction
--- +goose NO TRANSACTION
 -- +goose Up
-SET statement_timeout = '30min';
--- squawk-ignore ban-drop-index
-DROP INDEX CONCURRENTLY IF EXISTS note_body;
--- squawk-ignore prefer-robust-stmts
-CREATE INDEX CONCURRENTLY note_body ON note(body);
-RESET statement_timeout;
+-- The table has few rows, so blocking writes is short.
+-- squawk-ignore require-concurrent-index-creation, prefer-robust-stmts
+CREATE INDEX note_body ON note(body);
 ```
 
-`SET LOCAL` does nothing in such a file, hence the plain `SET`. `RESET` takes it
-back, since the files after it use the same connection.
+### When a released file is wrong
+
+**It fails on a real database,** on rows that no test had. A later file can't
+repair that, since the run stops at this one. First find out which databases have
+applied it. Each answers `SELECT version_id FROM goose_db_version`.
+
+- **None has:** correct the file, in a pull request that does nothing else. The
+  check refuses it, as it should. Whoever answers for the databases merges it all
+  the same. From then on the corrected file is the released one.
+- **One has:** the file stays as it is. In the database where it fails, change the
+  rows that stop it, as a change that is reviewed by itself, and run it again.
+
+**It was applied and did the wrong thing:** write a new file that corrects it. If
+rows are lost, that takes a restored copy of the database.
 
 ## In a pull request
 
 ```yaml
-on: pull_request
+on:
+  pull_request:
+    # And when it is pointed at another branch, which "edited" says.
+    types: [opened, synchronize, reopened, edited]
 jobs:
   migrations:
     runs-on: ubuntu-24.04
@@ -108,6 +146,17 @@ It compares the pull request with the branch it goes to:
 3. The released files run on an empty PostgreSQL 18, and then the new ones, as
    the owner and with the same limits. `roles` are the other roles the files
    name. A role missing from the list fails here, not on the real database.
+
+That database has no rows but those the files write. A file that changes rows
+needs a test of the application's own, with rows like the real ones.
+
+**What it can't see.** A pull request brings its own workflow, so one that changes
+this job, its `directory`, or where the files are, chooses what is checked. A
+reviewer has to look at those. The command checks every applied file again before
+it applies anything.
+
+Give it a job of its own, as above: it needs a fresh checkout, and leaves its own
+tools behind.
 
 It sees the branch as it was when the check ran. Require branches to be up to
 date before merging, or two pull requests can bring the same number.
@@ -137,9 +186,11 @@ function. A reviewer has to look for those.
 goose keeps its own table, `goose_db_version`, as its command does, so that
 command can go on with the same database. Beside it, `migration_digest` has the
 SHA-256 of each file as it was applied. A file that something else applied has no
-digest. It is accepted, and named in the output.
+digest, and then the run is refused, since nothing says what was applied. Whoever
+has made sure of it adds the row: the number, and what `sha256sum` prints.
 
 ## Work on it
 
 `mise install`, then `mise run ci`. The tests start their own PostgreSQL, without
-Docker. A tag `vX.Y.Z` on `main` publishes `ghcr.io/rmypg/migrate:vX.Y.Z`.
+Docker. A release is a tag `vX.Y.Z` on `main`. Applications name the action by the
+tag's full commit.
