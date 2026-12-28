@@ -1,7 +1,8 @@
 name: CI
 
 # Tests pull requests and builds their image without pushing it. A vX.Y.Z tag is a
-# release: it runs the same checks, then publishes ghcr.io/rmypg/migrate:vX.Y.Z.
+# release: it runs the lint and the tests again, then publishes
+# ghcr.io/rmypg/migrate:vX.Y.Z.
 # That changes no application, since each names the version it uses.
 on:
   pull_request:
@@ -76,17 +77,8 @@ jobs:
           # What a release holds must not come from a cache that others fill.
           cache: false
 
-      # The action's default builder image is a mutable tag.
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          driver-opts: image=moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
-
       - name: Build the image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          load: true
-          tags: migrate:ci
+        run: docker build --tag migrate:ci .
 
       - name: Smoke-test the image
         env:
@@ -102,6 +94,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      IMAGE: ghcr.io/rmypg/migrate:${{ github.ref_name }}
     steps:
       # The whole history, so that the check below can see main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,36 +115,18 @@ jobs:
           # What a release holds must not come from a cache that others fill.
           cache: false
 
-      # The action's default builder image is a mutable tag.
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          driver-opts: image=moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
-
-      # Labels the image with org.opencontainers.image.source and .revision,
-      # and tags it with the Git tag and no other name.
-      - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ghcr.io/rmypg/migrate
-          flavor: latest=false
-          tags: type=ref,event=tag
-
-      # Loaded to run the smoke test before anything is pushed. The push below
-      # builds from this builder's cache, with the same context and arguments,
-      # so it publishes these layers.
+      # The labels name the repository and the commit the image comes from.
       - name: Build the image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          load: true
-          tags: migrate:ci
-          labels: ${{ steps.meta.outputs.labels }}
+        run: |
+          docker build --tag "$IMAGE" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
 
       - name: Smoke-test the image
         env:
           # Only the database, which is all that was installed.
           MISE_EXEC_AUTO_INSTALL: 'false'
-        run: mise exec -- scripts/smoke-test-image.sh migrate:ci
+        run: mise exec -- scripts/smoke-test-image.sh "$IMAGE"
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -159,10 +135,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The image that was just tested, not a second build.
       - name: Publish the image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+        run: docker push "$IMAGE"

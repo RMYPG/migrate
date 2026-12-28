@@ -27,11 +27,13 @@ CREATE ROLE app_owner LOGIN;
 CREATE ROLE app_server LOGIN;
 CREATE DATABASE application OWNER app_owner;
 SQL
+user=$(docker image inspect --format '{{.Config.User}}' "$image")
+test "$user" = '65532:65532'
 # The image's user has to reach the socket.
 chmod 755 "$work" "$work/socket"
 
 run() {
-  docker run --rm --read-only --user 65532:65532 --cap-drop ALL \
+  docker run --rm --read-only --cap-drop ALL \
     --security-opt no-new-privileges --network none \
     --volume "$PWD/example/migrations:/migrations:ro" \
     --volume "$work/socket:/socket" \

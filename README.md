@@ -30,7 +30,16 @@ COPY --from=ghcr.io/rmypg/migrate:v0.2.0@sha256:… /migrate /migrate
 COPY migrations /migrations
 ```
 
+The image is for `linux/amd64`. `docker buildx imagetools inspect
+ghcr.io/rmypg/migrate:v0.2.0` prints its digest.
+
 The application's tests run the same command to bring their database up to date.
+The database has to be on `localhost`, since any other address needs a verified
+certificate:
+
+```sh
+docker run --rm --network host -v "$PWD/migrations:/migrations:ro" -e DATABASE_URL ghcr.io/rmypg/migrate:v0.2.0
+```
 
 **In Go,** the module takes the place of that image, so that `go.mod` names one
 version for the command and for the tests, which call `migrate.Up`:
