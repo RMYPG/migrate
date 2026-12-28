@@ -1,0 +1,51 @@
+name: Check migrations
+description: >-
+  Checks the SQL migrations of a pull request: no released file changed, the new
+  ones follow the SQL rules, and all of them run on PostgreSQL 18.
+inputs:
+  directory:
+    description: The directory of the SQL files, from the repository's root.
+    required: true
+  owner:
+    description: The role that owns the database, as on the platform.
+    default: migration_owner
+  roles:
+    description: The other roles that the migrations name, separated by spaces.
+    default: ''
+runs:
+  using: composite
+  steps:
+    # Only what check.sh uses, at the versions of this repository's mise.toml.
+    - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
+      with:
+        version: 2026.10.8
+        # The workflow that uses this may publish something too, and what it
+        # publishes must not come from a cache that others fill.
+        cache: false
+        working_directory: ${{ github.action_path }}
+        install_args: go github:sbdchd/squawk github:theseus-rs/postgresql-binaries
+
+    - shell: bash
+      env:
+        ACTION: ${{ github.action_path }}
+        DIRECTORY: ${{ inputs.directory }}
+        OWNER: ${{ inputs.owner }}
+        ROLES: ${{ inputs.roles }}
+        MISE_TRUSTED_CONFIG_PATHS: ${{ github.action_path }}
+        # Not the linters of this repository, which mise.toml lists too.
+        MISE_EXEC_AUTO_INSTALL: 'false'
+      run: |
+        set -euo pipefail
+        # A pull request is checked out merged into its base, which is then the
+        # first parent. A branch's own last commit can be a merge too, so it has
+        # to be the commit that GitHub made.
+        if [ "$GITHUB_EVENT_NAME" != pull_request ] || [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ] ||
+          ! git rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null; then
+          echo '::error::This check runs on pull_request, after actions/checkout with fetch-depth: 2 and no ref.'
+          exit 1
+        fi
+        # On one line or on several.
+        roles=()
+        while read -ra line; do roles+=("${line[@]}"); done <<<"$ROLES"
+        base=$(git rev-parse 'HEAD^1')
+        mise -C "$ACTION" exec -- "$ACTION/check.sh" "$PWD" "$DIRECTORY" "$base" "$OWNER" "${roles[@]}"

@@ -1,0 +1,16 @@
+# The rules for an application's new migrations. Why each one:
+# https://github.com/RMYPG/migrate#sql-rules
+pg_version = "18.0"
+# goose runs each file in a transaction.
+assume_in_transaction = true
+# The migrate command sets both for every file.
+excluded_rules = ["require-lock-timeout", "require-statement-timeout"]
+# Off by default. Each takes away, or newly refuses, something that the version
+# of the application that is still running may rely on.
+included_rules = [
+  "ban-revoke",
+  "ban-drop-index",
+  "ban-drop-trigger",
+  "ban-disable-trigger",
+  "ban-new-write-restriction",
+]

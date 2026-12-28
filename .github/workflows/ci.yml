@@ -1,0 +1,50 @@
+name: CI
+
+# A release is a tag vX.Y.Z on main. It publishes nothing: applications take the
+# program as a Go module and the action by its commit.
+on:
+  pull_request:
+
+# Each job declares what it needs; nothing is granted by default.
+permissions: {}
+
+concurrency:
+  # A newer push to a pull request supersedes the older run.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
+        with:
+          version: 2026.10.8
+
+      - name: Lint and test
+        run: mise run ci
+
+  # Uses the action as an application does, on the example.
+  action:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - uses: ./
+        with:
+          directory: example/migrations
+          owner: app_owner
+          roles: app_server
