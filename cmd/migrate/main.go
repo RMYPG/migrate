@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,10 +22,20 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
+// stopWithin is how long a run may go on after a signal. Kubernetes kills it after
+// 30 seconds by default, and pgx tries to cancel a statement for 15.
+const stopWithin = 20 * time.Second
+
 func main() {
 	// Kubernetes ends a pod with SIGTERM. PostgreSQL then rolls back.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Not everything heeds ctx: goose gives its lock back without a limit.
+	context.AfterFunc(ctx, func() {
+		time.Sleep(stopWithin)
+		fmt.Fprintln(os.Stderr, "migrate: stopped without an answer after", stopWithin)
+		os.Exit(1)
+	})
 	err := run(ctx, os.Args[1:], os.Getenv, os.Stdout)
 	if errors.Is(err, flag.ErrHelp) {
 		return
@@ -64,7 +75,16 @@ func run(ctx context.Context, args []string, getenv func(string) string, out io.
 	}
 	cfg.RuntimeParams["lock_timeout"] = milliseconds(*lockTimeout)
 	cfg.RuntimeParams["statement_timeout"] = milliseconds(*statementTimeout)
-	db := stdlib.OpenDB(*cfg)
+	// When ctx ends during a statement, pgx returns at once and asks PostgreSQL to
+	// cancel it in the background. If the process ended before that, the statement
+	// would go on and keep its locks. So this waits until every connection is
+	// closed, for which pgx takes 15 seconds at most.
+	var connections sync.WaitGroup
+	db := stdlib.OpenDB(*cfg, stdlib.OptionAfterConnect(func(_ context.Context, conn *pgx.Conn) error {
+		connections.Go(func() { <-conn.PgConn().CleanupDone() })
+		return nil
+	}))
+	defer connections.Wait()
 	defer func() { _ = db.Close() }()
 
 	result, err := migrate.Up(ctx, db, os.DirFS(*dir))

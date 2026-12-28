@@ -4,9 +4,16 @@ package postgrestest
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -27,6 +34,9 @@ const (
 	Owner     = "app_owner"
 	Other     = "app_other"
 )
+
+// Password is Owner's. Only TLSURL needs it.
+const Password = "hunter2"
 
 const startTimeout = time.Minute
 
@@ -65,6 +75,19 @@ func New(t testing.TB) *Database {
 // URL is the address of the database for role.
 func (db *Database) URL(role string) string { return db.server.url(role, db.name) }
 
+// TLSAddress is where the server listens for TLSURL.
+func (db *Database) TLSAddress() string { return db.server.tlsAddress }
+
+// TLSURL is the address of the database for Owner as production has it: over
+// TCP, with a verified certificate and a password. It connects to address, which
+// is TLSAddress or something on 127.0.0.1 that passes on to it.
+func (db *Database) TLSURL(address string) string {
+	return (&url.URL{
+		Scheme: "postgres", User: url.UserPassword(Owner, Password), Host: address, Path: "/" + db.name,
+		RawQuery: url.Values{"sslmode": {"verify-full"}, "sslrootcert": {filepath.Join(db.server.dir, "server.crt")}}.Encode(),
+	}).String()
+}
+
 // Connect returns a connection as role that closes when the test ends.
 func (db *Database) Connect(t testing.TB, role string) *pgx.Conn {
 	t.Helper()
@@ -81,8 +104,9 @@ type server struct {
 	// dir holds its files and its socket.
 	dir string
 	// alive is the end of a pipe that only this process holds. See supervise.
-	alive     io.Closer
-	databases atomic.Int64
+	alive      io.Closer
+	tlsAddress string
+	databases  atomic.Int64
 }
 
 var started = sync.OnceValues(start)
@@ -115,7 +139,9 @@ func socketRoot() string {
 // the test process ends, even killed. A test's own clean-up would not run then.
 const supervise = `
 postgres -D "$1/data" -k "$1" \
-  -c listen_addresses= -c max_connections=100 -c shared_buffers=32MB \
+  -c listen_addresses=127.0.0.1 -c port="$2" \
+  -c ssl=on -c ssl_cert_file="$1/server.crt" -c ssl_key_file="$1/server.key" \
+  -c max_connections=100 -c shared_buffers=32MB \
   -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
   >"$1/log" 2>&1 </dev/null &
 read -r _
@@ -136,8 +162,21 @@ func (s *server) run() error {
 		return fmt.Errorf("initdb: %w\n%s", err, out)
 	}
 
+	if err := writeCertificate(s.dir); err != nil {
+		return err
+	}
+	// Other users of this machine can reach the TCP port, but not the socket.
+	access := fmt.Sprintf("local all all trust\nhostssl all %s 127.0.0.1/32 scram-sha-256\n", Owner)
+	if err := os.WriteFile(filepath.Join(s.dir, "data", "pg_hba.conf"), []byte(access), 0o600); err != nil {
+		return err
+	}
+	var err error
+	if s.tlsAddress, err = freeAddress(ctx); err != nil {
+		return err
+	}
+
 	// It must outlive ctx, and this function.
-	supervisor := exec.CommandContext(context.Background(), "sh", "-c", supervise, "sh", s.dir) //nolint:gosec // The directory is ours.
+	supervisor := exec.CommandContext(context.Background(), "sh", "-c", supervise, "sh", s.dir, s.port()) //nolint:gosec // The directory is ours.
 	// Its own process group: Ctrl-C ends the tests, and their end ends it.
 	supervisor.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	alive, err := supervisor.StdinPipe()
@@ -160,13 +199,60 @@ func (s *server) run() error {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	return s.exec("postgres", fmt.Sprintf("CREATE ROLE %s LOGIN; CREATE ROLE %s LOGIN", Owner, Other))
+	return s.exec("postgres", fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s'; CREATE ROLE %s LOGIN", Owner, Password, Other))
+}
+
+// freeAddress returns an address that nothing listens on. PostgreSQL can't choose
+// one itself.
+func freeAddress(ctx context.Context) (string, error) {
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	return listener.Addr().String(), listener.Close()
+}
+
+// writeCertificate writes server.crt, which is its own authority, and server.key.
+func writeCertificate(dir string) error {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+		IsCA:        true, BasicConstraintsValid: true,
+	}
+	certificate, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		return err
+	}
+	private, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return err
+	}
+	for name, block := range map[string]*pem.Block{
+		"server.crt": {Type: "CERTIFICATE", Bytes: certificate},
+		"server.key": {Type: "PRIVATE KEY", Bytes: private},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(block), 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// port also names the socket.
+func (s *server) port() string {
+	_, port, _ := net.SplitHostPort(s.tlsAddress)
+	return port
 }
 
 func (s *server) url(role, name string) string {
 	return (&url.URL{
 		Scheme: "postgres", User: url.User(role), Path: "/" + name,
-		RawQuery: url.Values{"host": {s.dir}}.Encode(),
+		RawQuery: url.Values{"host": {s.dir}, "port": {s.port()}}.Encode(),
 	}).String()
 }
 
