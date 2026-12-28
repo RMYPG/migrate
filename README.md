@@ -41,7 +41,13 @@ One in another language builds it in a stage of its own:
 ```dockerfile
 FROM golang:1.27.2 AS migrate
 RUN CGO_ENABLED=0 GOBIN=/out go install github.com/RMYPG/migrate/cmd/migrate@v0.1.0
+
+# In the image, which needs no Go:
+COPY --from=migrate /out/migrate /migrate
+COPY migrations /migrations
 ```
+
+Its tests run the command to bring their database up to date.
 
 Run `/migrate` with `DATABASE_URL` set, before the new version starts:
 
