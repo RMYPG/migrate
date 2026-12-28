@@ -26,26 +26,26 @@ needs nothing else, Go included.
 **In any language,** copy it from this repository's image:
 
 ```dockerfile
-COPY --from=ghcr.io/rmypg/migrate:v0.2.0@sha256:… /migrate /migrate
+COPY --from=ghcr.io/rmypg/migrate:v0.2.1@sha256:… /migrate /migrate
 COPY migrations /migrations
 ```
 
 The image is for `linux/amd64`. `docker buildx imagetools inspect
-ghcr.io/rmypg/migrate:v0.2.0` prints its digest.
+ghcr.io/rmypg/migrate:v0.2.1` prints its digest.
 
 The application's tests run the same command to bring their database up to date.
 The database has to be on `localhost`, since any other address needs a verified
 certificate:
 
 ```sh
-docker run --rm --network host -v "$PWD/migrations:/migrations:ro" -e DATABASE_URL ghcr.io/rmypg/migrate:v0.2.0
+docker run --rm --network host -v "$PWD/migrations:/migrations:ro" -e DATABASE_URL ghcr.io/rmypg/migrate:v0.2.1
 ```
 
 **In Go,** the module takes the place of that image, so that `go.mod` names one
 version for the command and for the tests, which call `migrate.Up`:
 
 ```sh
-go get -tool github.com/RMYPG/migrate/cmd/migrate@v0.2.0
+go get -tool github.com/RMYPG/migrate/cmd/migrate@v0.2.1
 ```
 
 ```dockerfile
@@ -76,6 +76,15 @@ safe to run again. An application that has to answer sooner sets less.
 A statement may run for 5 minutes (`-statement-timeout`). A file that needs longer
 can say `SET LOCAL statement_timeout = '10min';`, if whatever runs the command
 gives it that long.
+
+A run that is stopped, by SIGTERM as Kubernetes does or by Ctrl-C, tells
+PostgreSQL to cancel the statement that is running. It ends with 1 once
+PostgreSQL has rolled the file back and let go of its locks, which usually takes
+less than a second. It is safe to run again. If PostgreSQL doesn't answer, the run
+ends all the same, after 20 seconds at most. The statement can then hold its locks
+until `-statement-timeout`. So give the run at least the 30 seconds that Kubernetes
+gives by default (`terminationGracePeriodSeconds`): a run that is killed cancels
+nothing.
 
 An older image leaves a newer database alone. It applies nothing and ends with 0.
 
