@@ -1,0 +1,161 @@
+// Package migrate brings a PostgreSQL database up to date with an application's
+// SQL files. goose applies them. This package adds what goose's own command
+// doesn't do: one run at a time, only as the role that owns the database, and
+// never past a file that changed after it was applied.
+//
+// goose keeps its history as it always does, so its own command can go on with
+// the same database.
+package migrate
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path"
+	"regexp"
+	"strings"
+
+	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
+)
+
+// A Result is what a run did.
+type Result struct {
+	// Applied names the migrations this run applied, in order.
+	Applied []string
+	// Unchecked names those the database has without a digest, because something
+	// other than this package applied them. A later change to one goes unseen.
+	Unchecked []string
+}
+
+// lockSeconds is how long a run waits for another one to end.
+const lockSeconds = 300
+
+// Up applies the files at the top of files that the database behind db does not
+// have yet, each in a transaction of its own. After an error, Result still says
+// what was applied before it. A database that has more than files is left alone,
+// so an older version of an application can come back.
+func Up(ctx context.Context, db *sql.DB, files fs.FS) (Result, error) {
+	var result Result
+	all, err := read(files)
+	if err != nil {
+		return result, err
+	}
+	if err := checkOwner(ctx, db); err != nil {
+		return result, err
+	}
+	// Before anything runs, so that nothing is built on an edited file.
+	if _, err := all.check(ctx, db); err != nil {
+		return result, err
+	}
+
+	history, err := newStore(all)
+	if err != nil {
+		return result, err
+	}
+	// Tries once a second. It holds the lock on the connection that migrates, so
+	// the lock can't outlive the migration, nor the migration the lock.
+	locker, err := lock.NewPostgresSessionLocker(lock.WithLockTimeout(1, lockSeconds))
+	if err != nil {
+		return result, err
+	}
+	provider, err := goose.NewProvider(goose.DialectCustom, db, files,
+		goose.WithStore(history), goose.WithSessionLocker(locker), goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		return result, err
+	}
+	done, err := provider.Up(ctx)
+	var partial *goose.PartialError
+	if errors.As(err, &partial) {
+		done = partial.Applied
+		err = fmt.Errorf("%s: %w", name(partial.Failed.Source.Path), partial.Err)
+	}
+	for _, m := range done {
+		result.Applied = append(result.Applied, name(m.Source.Path))
+	}
+	if err != nil {
+		return result, err
+	}
+	// Again, since another run may have applied other files while this one waited.
+	result.Unchecked, err = all.check(ctx, db)
+	return result, err
+}
+
+// checkOwner refuses to run as anyone but the database's owner, since tables
+// belong to whoever creates them.
+func checkOwner(ctx context.Context, db *sql.DB) error {
+	var user, owner string
+	err := db.QueryRowContext(ctx, `SELECT current_user, pg_get_userbyid(datdba)
+		FROM pg_database WHERE datname = current_database()`).Scan(&user, &owner)
+	if err != nil {
+		return err
+	}
+	if user != owner {
+		return fmt.Errorf("connected as %s, but %s owns the database, and tables belong to whoever creates them", user, owner)
+	}
+	return nil
+}
+
+var (
+	fileName = regexp.MustCompile(`^[0-9]{4}_[a-z0-9_]*[a-z0-9]\.sql$`)
+	upLine   = regexp.MustCompile(`(?m)^-- \+goose Up[ \t\r]*$`)
+	// goose reads every comment line with +goose in it, in any case.
+	refusedLine = regexp.MustCompile(`(?im)^[ \t]*--.*\+goose[ \t]+(down|envsub)`)
+)
+
+// migrations are an application's files, the first being number 1.
+type migrations []migration
+
+type migration struct {
+	name string
+	// digest is the SHA-256 of the file.
+	digest string
+}
+
+func name(file string) string { return strings.TrimSuffix(path.Base(file), ".sql") }
+
+// read returns the migrations in files, if each follows the rules.
+func read(files fs.FS) (migrations, error) {
+	entries, err := fs.ReadDir(files, ".")
+	if err != nil {
+		return nil, err
+	}
+	var all migrations
+	for _, entry := range entries {
+		file := entry.Name()
+		switch strings.ToLower(path.Ext(file)) {
+		case ".sql":
+		case ".go":
+			return nil, fmt.Errorf("%s: a migration is SQL", file)
+		default:
+			continue
+		}
+		if !fileName.MatchString(file) {
+			return nil, fmt.Errorf("%s: a migration is named like 0001_first_tables.sql", file)
+		}
+		if number := len(all) + 1; !strings.HasPrefix(file, fmt.Sprintf("%04d_", number)) {
+			return nil, fmt.Errorf("%s is not number %d: the numbers have no gap and none twice", file, number)
+		}
+		content, err := fs.ReadFile(files, file)
+		if err != nil {
+			return nil, err
+		}
+		if !upLine.Match(content) {
+			return nil, fmt.Errorf(`%s has no line "-- +goose Up"`, file)
+		}
+		switch refused := refusedLine.FindSubmatch(content); {
+		case refused == nil:
+		case strings.EqualFold(string(refused[1]), "down"):
+			return nil, fmt.Errorf("%s has a +goose Down part: to take something back, write a new migration", file)
+		default:
+			return nil, fmt.Errorf("%s uses +goose ENVSUB: the same file would do different things", file)
+		}
+		all = append(all, migration{name: name(file), digest: digest(content)})
+	}
+	if len(all) == 0 {
+		return nil, errors.New("no migrations: is this the right directory?")
+	}
+	return all, nil
+}
